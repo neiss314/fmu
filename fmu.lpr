@@ -18,7 +18,7 @@ uses
 const
   JSONInfoFull = 'https://mods.factorio.com/api/mods/';
   // Базовые URL для получения информации о модах и скачивания файлов
-  ModDownloadURL = '';
+  ModDownloadURL = 'https://mods-storage.re146.dev/';
   // Зеркало для скачивания (добавлено в релизных exe)
   IgnoredMods: array[0..4] of string = ('base', 'space-age', 'quality', 'recycler', 'elevated-rails');
   // Список модов, которые игнорируются при обработке зависимостей (встроенные моды Factorio)
@@ -27,6 +27,8 @@ const
 
   // Размер буфера для чтения данных (используется при работе с файлами и сетью)
   BUFFER_SIZE = 65535;
+  // Таймаут сетевых операций WinInet, мс (соединение / отправка / чтение)
+  NET_TIMEOUT_MS = 30000;
   // User-Agent для HTTP-запросов (имитация браузера)
   strUserAgentDefault = 'Mozilla/5.0 (Windows; U; MSIE 7.0; Windows NT 6.0; en-US)';
   // Флаги для WinInet: не использовать кэш, всегда загружать заново
@@ -36,6 +38,8 @@ var
   GlobalInetSession: HINTERNET = nil; // Глобальный сеанс WinInet (открывается один раз)
   GetStartDir: string;
   // Рабочая папка, в которой ищем моды (передаётся через параметр -P)
+  IncludeRecommended: Boolean = False;
+  // Скачивать ли рекомендованные моды (ключ -R); используется и при разборе зависимостей скачанных модов
 
 type
   // Указатель на запись TModInfo
@@ -47,6 +51,7 @@ type
     CurrentVer: string;   // Текущая версия (из локального ZIP)
     LatestVer: string;    // Последняя доступная версия (из API)
     ExpectedSHA1: string; // Ожидаемый SHA1 (из API, для проверки целостности)
+    FileName: string;     // Полный путь к локальному ZIP-файлу этого мода
   end;
 
   // Процедура для вывода сообщения с заданным цветом текста
@@ -82,65 +87,74 @@ type
     end;
   end;
 
-  // Функция извлечения файла из ZIP-архива в поток памяти
+  // Функция извлечения файла из ZIP-архива в поток
   // Параметры:
-  //   fStream - поток, в который будет помещено содержимое файла
+  //   fStream - поток, в который будет записано содержимое файла (дописывается с текущей позиции)
   //   fZipFilePath - путь к ZIP-архиву
-  //   fUnpackedFile - имя файла внутри архива (можно использовать '*' для поиска в подпапках)
-  // Возвращает True при успешном извлечении, иначе False
-  function UnzipInStream(var fStream: TMemoryStream; const fZipFilePath, fUnpackedFile: string): Boolean;
+  //   fUnpackedFile - имя файла внутри архива (поиск идёт по маске '*' + имя, т.е. в любой подпапке)
+  // Возвращает True при успешном извлечении (прочитан хотя бы 1 байт и не было ошибок чтения), иначе False
+  function UnzipInStream(fStream: TStream; const fZipFilePath, fUnpackedFile: string): Boolean;
   var
     UnZipper: unzFile;               // дескриптор открытого ZIP-архива
     zfinfos: unz_file_info_ptr;       // указатель на информацию о файле в архиве
     li_SizeRead: LongInt;             // количество прочитанных байт за один раз
-    fMemorySize: LongWord;             // общий размер извлечённого файла
+    TotalRead: Int64;                 // общий размер извлечённого файла
     FBuffer: array[0..BUFFER_SIZE - 1] of Byte; // буфер для чтения
+    NameBuf: array[0..511] of AnsiChar;         // буфер под имя файла для unzGetCurrentFileInfo
     zipArchive, SearchingFile: String; // имена в ANSI-кодировке для unzOpen
-    fMemory: TMemoryStream;            // временный поток для накопления данных
+    FileOpened: Boolean;
   begin
     Result := False;
-    // Преобразуем имена в ANSI (требуется библиотекой unzip)
+    // Преобразуем имена (требуется библиотекой unzip)
     zipArchive := UTF8Encode(fZipFilePath);
     // Добавляем '*' в начале, чтобы найти файл в любой подпапке (структура Factorio: modname_version/info.json)
     SearchingFile := UTF8Encode('*' + fUnpackedFile);
-    fMemorySize := 0;
     UnZipper := unzOpen(PChar(zipArchive)); // открываем архив
+    if UnZipper = nil then
+    begin
+      Exit; // битый архив / не удалось открыть
+    end;
+    FileOpened := False;
     try
       // Ищем нужный файл внутри архива (по маске)
-      if unzLocateFile(UnZipper, PAnsiChar(SearchingFile)) = UNZ_OK then
+      if unzLocateFile(UnZipper, PAnsiChar(SearchingFile)) <> UNZ_OK then
       begin
-        unzOpenCurrentFile(UnZipper);          // открываем текущий файл для чтения
-        New(zfinfos);                            // выделяем память под информацию о файле
-        try
-          // Получаем информацию о файле (не используется, но требуется для корректной работы)
-          unzGetCurrentFileInfo(UnZipper, zfinfos, PAnsiChar(SearchingFile), SizeOf(SearchingFile), nil, 0, nil, 0);
-          fMemory := TMemoryStream.Create;
-          try
-            // Читаем данные из архива блоками, пока не достигнем конца
-            repeat
-              li_SizeRead := unzReadCurrentFile(UnZipper, @FBuffer[0], SizeOf(FBuffer));
-              if li_SizeRead <= 0 then
-              begin
-                Break;
-              end;                          // конец файла или ошибка
-              fMemory.WriteBuffer(FBuffer[0], li_SizeRead); // пишем во временный поток
-              Inc(fMemorySize, li_SizeRead);
-            until False;
-            fMemory.Position := 0;
-            if fMemorySize > 0 then
-            begin
-              fStream.CopyFrom(fMemory, fMemorySize); // копируем в итоговый поток
-              Result := True;
-            end;
-          finally
-            fMemory.Free;
+        Exit;
+      end;
+      if unzOpenCurrentFile(UnZipper) <> UNZ_OK then // открываем текущий файл для чтения
+      begin
+        Exit;
+      end;
+      FileOpened := True;
+      New(zfinfos);                            // выделяем память под информацию о файле
+      try
+        // Получаем информацию о файле (не используется, но требуется для корректной работы).
+        // Буфер имени должен быть настоящим буфером, а не SizeOf(string) = размер указателя.
+        unzGetCurrentFileInfo(UnZipper, zfinfos, @NameBuf[0], SizeOf(NameBuf), nil, 0, nil, 0);
+        TotalRead := 0;
+        // Читаем данные из архива блоками прямо в целевой поток, пока не достигнем конца
+        repeat
+          li_SizeRead := unzReadCurrentFile(UnZipper, @FBuffer[0], SizeOf(FBuffer));
+          if li_SizeRead < 0 then
+          begin
+            Exit; // ошибка чтения/распаковки – результат не считаем валидным
           end;
-        finally
-          Dispose(zfinfos); // освобождаем память
-        end;
+          if li_SizeRead = 0 then
+          begin
+            Break; // конец файла
+          end;
+          fStream.WriteBuffer(FBuffer[0], li_SizeRead);
+          Inc(TotalRead, li_SizeRead);
+        until False;
+        Result := TotalRead > 0;
+      finally
+        Dispose(zfinfos); // освобождаем память
       end;
     finally
-      unzCloseCurrentFile(UnZipper); // закрываем текущий файл
+      if FileOpened then
+      begin
+        unzCloseCurrentFile(UnZipper); // закрываем текущий файл
+      end;
       unzClose(UnZipper);             // закрываем архив
     end;
   end;
@@ -159,9 +173,8 @@ type
     try
       FS := TFileStream.Create(fFileName, fmOpenRead or fmShareDenyNone);
       try
-        if FS.Size >= 2 then
+        if FS.Read(Sig[0], 2) = 2 then
         begin
-          FS.Read(Sig[0], 2);
           Result := (Sig[0] = $50) and (Sig[1] = $4B); // первые два байта = 'P','K'
         end;
       finally
@@ -272,40 +285,32 @@ type
     end;
   end;
 
-  // Загружает файл из URL и сохраняет на диск, отображает прогресс.
-  // Возвращает SHA1 скачанного файла или пустую строку при ошибке.
-  function DownloadFile(const fURL, fSaveToFileName: string): string;
+  // Скачивает URL в файл fFileName, отображает прогресс.
+  // Возвращает True, если данные получены и записаны (размер > 0). Файл при ошибке может остаться – удаляет вызывающий.
+  function FetchToFile(const fURL, fFileName: string; out fSize: Int64): Boolean;
   var
-    hSession, hFile: HINTERNET;
-    FS: TFileStream = nil;
+    hFile: HINTERNET;
+    FS: TFileStream;
     Buffer: array[0..BUFFER_SIZE - 1] of Byte;
     BytesRead: DWORD;
-    DownloadedSize: Int64 = 0;
     StatusCode: DWORD;
     StatusSize: DWORD;
-    Index: DWORD = 0;
-    ContentLength: Int64 = 0;          // полный размер файла (если известен)
-    ContentLengthDW: DWORD = 0;
-    ContentSize: DWORD = 0;
+    Index: DWORD;
+    ContentLength: Int64;          // полный размер файла (если известен), иначе -1
+    ContentLengthDW: DWORD;
+    ContentSize: DWORD;
   begin
-    Result := '';
-    hSession := GlobalInetSession;
-    if hSession = nil then
+    Result := False;
+    fSize := 0;
+    hFile := InternetOpenUrl(GlobalInetSession, PChar(fURL), nil, 0, dwFlags, 0);
+    if hFile = nil then
     begin
-      WriteLn('Failed to initialize internet connection');
+      WriteLn('Failed to connect to server');
       Exit;
     end;
-
-    hFile := nil;
     try
-      hFile := InternetOpenUrl(hSession, PChar(fURL), nil, 0, dwFlags, 0);
-      if hFile = nil then
-      begin
-        WriteLn('Failed to connect to server');
-        Exit;
-      end;
-
       // Получаем статус ответа
+      Index := 0;
       StatusSize := SizeOf(StatusCode);
       if not HttpQueryInfo(hFile, HTTP_QUERY_STATUS_CODE or HTTP_QUERY_FLAG_NUMBER, @StatusCode, StatusSize, Index) then
       begin
@@ -320,6 +325,9 @@ type
       end;
 
       // Пытаемся узнать размер файла из заголовка Content-Length
+      // (Index обнуляем перед каждым запросом – это in/out параметр)
+      Index := 0;
+      ContentLengthDW := 0;
       ContentSize := SizeOf(ContentLengthDW);
       if HttpQueryInfo(hFile, HTTP_QUERY_CONTENT_LENGTH or HTTP_QUERY_FLAG_NUMBER, @ContentLengthDW, ContentSize, Index) then
       begin
@@ -331,94 +339,241 @@ type
       end; // размер неизвестен
 
       // Создаём файл для записи
-      FS := TFileStream.Create(fSaveToFileName, fmCreate);
-      // Читаем данные и отображаем прогресс
-      while True do
-      begin
-        if not InternetReadFile(hFile, @Buffer, SizeOf(Buffer), BytesRead) then
+      FS := TFileStream.Create(fFileName, fmCreate);
+      try
+        // Читаем данные и отображаем прогресс
+        while True do
         begin
-          WriteLn('Failed to read from server');
-          Exit;
-        end;
-        if BytesRead = 0 then
-        begin
-          Break;
-        end;
-        FS.WriteBuffer(Buffer, BytesRead);
-        Inc(DownloadedSize, BytesRead);
-
-        // Вывод прогресса в консоль (одна строка обновляется)
-        if ContentLength > 0 then
-        begin
-          if ContentLength < 1024 * 1024 then // размер в килобайтах
+          if not InternetReadFile(hFile, @Buffer, SizeOf(Buffer), BytesRead) then
           begin
-            Write(#13, '  Downloaded: ', DownloadedSize div 1024, ' KB / ', ContentLength div 1024, ' KB (',
-              (DownloadedSize * 100) div ContentLength, '%)');
-          end
-          else // размер в мегабайтах
-          begin
-            Write(#13, '  Downloaded: ', DownloadedSize div (1024 * 1024), ' MB / ', ContentLength div (1024 * 1024),
-              ' MB (', (DownloadedSize * 100) div ContentLength, '%)');
+            if fSize > 0 then
+            begin
+              WriteLn; // уходим со строки прогресса
+            end;
+            WriteLn('Failed to read from server');
+            Exit;
           end;
-        end
-        else
-        begin
-          if DownloadedSize < 1024 * 1024 then
+          if BytesRead = 0 then
           begin
-            Write(#13, '  Downloaded: ', DownloadedSize div 1024, ' KB');
+            Break;
+          end;
+          FS.WriteBuffer(Buffer, BytesRead);
+          Inc(fSize, BytesRead);
+
+          // Вывод прогресса в консоль (одна строка обновляется)
+          if ContentLength > 0 then
+          begin
+            if ContentLength < 1024 * 1024 then // размер в килобайтах
+            begin
+              Write(#13, '  Downloaded: ', fSize div 1024, ' KB / ', ContentLength div 1024, ' KB (',
+                (fSize * 100) div ContentLength, '%)');
+            end
+            else // размер в мегабайтах
+            begin
+              Write(#13, '  Downloaded: ', fSize div (1024 * 1024), ' MB / ', ContentLength div (1024 * 1024),
+                ' MB (', (fSize * 100) div ContentLength, '%)');
+            end;
           end
           else
           begin
-            Write(#13, '  Downloaded: ', DownloadedSize div (1024 * 1024), ' MB');
+            if fSize < 1024 * 1024 then
+            begin
+              Write(#13, '  Downloaded: ', fSize div 1024, ' KB');
+            end
+            else
+            begin
+              Write(#13, '  Downloaded: ', fSize div (1024 * 1024), ' MB');
+            end;
           end;
         end;
+        if fSize > 0 then
+        begin
+          WriteLn; // переход на новую строку после завершения прогресса
+          Result := True;
+        end
+        else
+        begin
+          WriteLn('Download failed (empty response)');
+        end;
+      finally
+        FS.Free;
       end;
-      WriteLn; // переход на новую строку после завершения прогресса
     finally
-      if hFile <> nil then
-      begin
-        InternetCloseHandle(hFile);
-      end;
-      FreeAndNil(FS);
+      InternetCloseHandle(hFile);
+    end;
+  end;
+
+  // Загружает файл из URL на диск, проверяет ZIP-сигнатуру и SHA1 (если fExpectedSHA1 не пустой).
+  // Скачивание идёт во временный файл (*.part); итоговый файл появляется только после успешной проверки,
+  // поэтому оборванная или битая загрузка никогда не остаётся в папке модов и не затирает существующий файл.
+  // Возвращает True, если итоговый файл сохранён и проверен.
+  function DownloadFile(const fURL, fSaveToFileName, fExpectedSHA1: string): Boolean;
+  var
+    TmpFileName, ComputedSHA1: string;
+    DownloadedSize: Int64;
+    Fetched: Boolean;
+  begin
+    Result := False;
+    if GlobalInetSession = nil then
+    begin
+      WriteLn('Failed to initialize internet connection');
+      Exit;
     end;
 
-    // Проверяем результат скачивания
-    if DownloadedSize > 0 then
-    begin
-      if IsValidZipFile(fSaveToFileName) then
+    TmpFileName := fSaveToFileName + '.part';
+    DownloadedSize := 0;
+    try
+      Fetched := FetchToFile(fURL, TmpFileName, DownloadedSize);
+    except
+      on E: Exception do
       begin
-        WriteLn('  Downloaded: ', DownloadedSize, ' bytes');
-        Result := CalculateFileSHA1(fSaveToFileName);
-        if Result = '' then
-        begin
-          WriteLn('Failed to calculate SHA1, deleting file');
-          DeleteFile(fSaveToFileName);
-        end;
+        WriteLn('Download error: ', E.Message);
+        Fetched := False;
+      end;
+    end;
+
+    if not Fetched then
+    begin
+      Msg('  Download failed', $0C); // красный цвет
+      DeleteFile(TmpFileName);
+      Exit;
+    end;
+
+    if not IsValidZipFile(TmpFileName) then
+    begin
+      WriteLn('Warning: downloaded file is not a valid ZIP archive');
+      DeleteFile(TmpFileName);
+      Exit;
+    end;
+    WriteLn('  Downloaded: ', DownloadedSize, ' bytes');
+
+    ComputedSHA1 := CalculateFileSHA1(TmpFileName);
+    if ComputedSHA1 = '' then
+    begin
+      WriteLn('Failed to calculate SHA1, deleting file');
+      DeleteFile(TmpFileName);
+      Exit;
+    end;
+
+    if fExpectedSHA1 <> '' then
+    begin
+      if SameText(ComputedSHA1, fExpectedSHA1) then
+      begin
+        Msg('  SHA1 check passed', $0A); // зелёный
       end
       else
       begin
-        WriteLn('Warning: downloaded file is not a valid ZIP archive');
-        DeleteFile(fSaveToFileName);
+        Msg('  SHA1 mismatch!', $0C); // красный
+        WriteLn('    Expected: ', fExpectedSHA1);
+        WriteLn('    Got:      ', ComputedSHA1);
+        DeleteFile(TmpFileName); // удаляем битый файл
+        Exit;
       end;
     end
     else
     begin
-      Msg('  Download failed', $0C); // красный цвет
-      if FileExists(fSaveToFileName) then
+      WriteLn('  SHA1 verification skipped (no checksum provided)');
+    end;
+
+    // Подменяем итоговый файл только после успешной проверки
+    if FileExists(fSaveToFileName) then
+    begin
+      DeleteFile(fSaveToFileName);
+    end;
+    if not RenameFile(TmpFileName, fSaveToFileName) then
+    begin
+      Msg('  Failed to save file: ' + fSaveToFileName, $0C);
+      DeleteFile(TmpFileName);
+      Exit;
+    end;
+    Result := True;
+  end;
+
+  // Читает следующую числовую компоненту версии ("1.2.3": 1, затем 2, затем 3) и сдвигает позицию p.
+  // За пределами строки возвращает 0.
+  function NextVersionPart(const s: string; var p: Integer): Int64;
+  begin
+    Result := 0;
+    while (p <= Length(s)) and (s[p] in ['0'..'9']) do
+    begin
+      Result := Result * 10 + (Ord(s[p]) - Ord('0'));
+      Inc(p);
+    end;
+    if (p <= Length(s)) and (s[p] = '.') then
+    begin
+      Inc(p);
+    end
+    else
+    begin
+      p := Length(s) + 1; // не цифра и не точка – дальше не разбираем
+    end;
+  end;
+
+  // Сравнивает версии вида "1.2.3": <0 если A<B, 0 если равны ("1.0" = "1.0.0"), >0 если A>B
+  function CompareVersions(const A, B: string): Integer;
+  var
+    pa, pb: Integer;
+    va, vb: Int64;
+  begin
+    pa := 1;
+    pb := 1;
+    while (pa <= Length(A)) or (pb <= Length(B)) do
+    begin
+      va := NextVersionPart(A, pa);
+      vb := NextVersionPart(B, pb);
+      if va <> vb then
       begin
-        DeleteFile(fSaveToFileName);
+        if va < vb then
+        begin
+          Result := -1;
+        end
+        else
+        begin
+          Result := 1;
+        end;
+        Exit;
+      end;
+    end;
+    Result := 0;
+  end;
+
+  // Из массива "releases" выбирает релиз с максимальной версией (не полагаемся на порядок в ответе API).
+  // Возвращает nil, если ни у одного релиза нет поля "version".
+  function FindLatestRelease(AReleases: TJsonNode): TJsonNode;
+  var
+    i: Integer;
+    Cur, VerNode: TJsonNode;
+    BestVer: string;
+  begin
+    Result := nil;
+    BestVer := '';
+    for i := 0 to AReleases.Count - 1 do
+    begin
+      Cur := AReleases.Child(i);
+      VerNode := Cur.Find('version');
+      if VerNode = nil then
+      begin
+        Continue;
+      end;
+      if (Result = nil) or (CompareVersions(VerNode.AsString, BestVer) > 0) then
+      begin
+        Result := Cur;
+        BestVer := VerNode.AsString;
       end;
     end;
   end;
 
-  // Извлекает имя мода из строки зависимости (пример: "? base >= 1.0" -> "base")
-  // Удаляет кавычки, игнорирует необязательные/противоречивые префиксы, отсекает операторы сравнения.
-  function ExtractModNameFromDependency(const fDepStr: String): String;
-  const
-    Operators: array[0..5] of String = ('>=', '>', '<=', '<', '=', '~');
+  // Извлекает имя мода из строки зависимости (пример: "? base >= 1.0" -> "base").
+  // Формат Factorio:  "name >= 1.0"  обязательная
+  //                   "~ name"       обязательная, не влияет на порядок загрузки
+  //                   "? name"       необязательная      "(?) name" – скрытая необязательная
+  //                   "! name"       несовместимость
+  // Необязательные зависимости возвращаются, только если fIncludeOptional = True.
+  // Для пропускаемых зависимостей возвращает пустую строку.
+  function ExtractModNameFromDependency(const fDepStr: String; fIncludeOptional: Boolean): String;
   var
     s: string;
-    p, i, FoundOpPos: Integer;
+    i: Integer;
   begin
     Result := '';
 
@@ -429,66 +584,44 @@ type
       Exit;
     end;
 
-    // Проверяем первый символ на специальные префиксы: ? ! ~ ( — такие зависимости игнорируем
-    if s[1] in ['?', '!', '~', '('] then
+    // Несовместимость – не скачиваем
+    if s[1] = '!' then
     begin
       Exit;
     end;
 
-    // Обработка скобок в начале: "(something) modname"
-    if (Length(s) >= 3) and (s[1] = '(') then
+    // Префиксы
+    if Copy(s, 1, 3) = '(?)' then
     begin
-      p := Pos(') ', s);
-      if p > 0 then
-      begin
-        s := Trim(Copy(s, p + 2, MaxInt));
-      end
-      else
-      begin
-        p := Pos(')', s);
-        if p > 0 then
-        begin
-          s := Trim(Copy(s, p + 1, MaxInt));
-        end;
-      end;
-      if (s = '') or (s[1] in ['?', '!', '~']) then
+      if not fIncludeOptional then
       begin
         Exit;
       end;
-    end;
-
-    // Ищем позицию первого оператора сравнения (>=, >, <=, <, =, ~)
-    FoundOpPos := Length(s) + 1;
-    for i := 0 to High(Operators) do
-    begin
-      p := Pos(Operators[i], s);
-      if (p > 0) and (p < FoundOpPos) then
-      begin
-        FoundOpPos := p;
-      end;
-    end;
-
-    // Отсекаем всё после оператора или после пробела, если оператор не найден
-    if FoundOpPos <= Length(s) then
-    begin
-      s := Trim(Copy(s, 1, FoundOpPos - 1));
+      s := Trim(Copy(s, 4, MaxInt));
     end
-    else
+    else if s[1] = '?' then
     begin
-      p := Pos(' ', s);
-      if p > 0 then
+      if not fIncludeOptional then
       begin
-        s := Trim(Copy(s, 1, p - 1));
+        Exit;
       end;
+      s := Trim(Copy(s, 2, MaxInt));
+    end
+    else if s[1] = '~' then
+    begin
+      s := Trim(Copy(s, 2, MaxInt)); // обязательная зависимость
     end;
 
-    if s <> '' then
+    // Имя заканчивается на первом пробеле или операторе сравнения (>=, >, <=, <, =)
+    i := 1;
+    while (i <= Length(s)) and not (s[i] in [' ', '<', '>', '=']) do
     begin
-      Result := s;
+      Inc(i);
     end;
+    Result := Copy(s, 1, i - 1);
   end;
 
-  // Получаем название мода из его URL
+  // Получаем название мода из его URL (https://mods.factorio.com/mod/<name>[/вкладка][?параметры])
   function ExtractModNameFromURL(const URL: string): string;
   var
     s: string;
@@ -496,50 +629,31 @@ type
   begin
     Result := '';
     s := Trim(URL);
-    if s = '' then
-    begin
-      Exit;
-    end;
     // Проверка: должен содержать /mod/
     p := Pos('/mod/', LowerCase(s));
     if p = 0 then
     begin
       Exit;
     end;
-    // Убираем параметры (?...)
-    p := Pos('?', s);
-    if p > 0 then
+    // Берём всё после '/mod/' и обрезаем по первому '/', '?' или '#'
+    // (иначе ссылки вида .../mod/name/downloads давали бы имя "downloads")
+    s := Copy(s, p + 5, MaxInt);
+    p := 1;
+    while (p <= Length(s)) and not (s[p] in ['/', '?', '#']) do
     begin
-      s := Copy(s, 1, p - 1);
+      Inc(p);
     end;
-    // Убираем завершающий слэш
-    while (s <> '') and (s[Length(s)] = '/') do
-    begin
-      Delete(s, Length(s), 1);
-    end;
-    // Берём часть после последнего '/'
-    p := LastDelimiter('/', s);
-    if p = 0 then
-    begin
-      Exit;
-    end;
-    Result := Copy(s, p + 1, MaxInt);
-    // Финальная проверка: имя не должно быть пустым
-    if Result = '' then
-    begin
-      Exit;
-    end;
+    Result := Copy(s, 1, p - 1);
   end;
 
-  //Проверям на совпадение названия мода в списке игнорируемых модов
-  function IsModIgnored(const fName: string): Boolean;
+  function IsModIgnored(const AName: string): Boolean;
   var
-    i: Integer;
+    k: Integer;
   begin
     Result := False;
-    for i := Low(IgnoredMods) to High(IgnoredMods) do
+    for k := Low(IgnoredMods) to High(IgnoredMods) do
     begin
-      if fName = IgnoredMods[i] then
+      if AName = IgnoredMods[k] then
       begin
         Result := True;
         Break;
@@ -547,19 +661,93 @@ type
     end;
   end;
 
-  // Процедура загрузки недостающего мода (зависимости) и добавления его в список.
-  // Рекурсивно добавляет собственные зависимости этого мода в список fDependencies.
-  procedure DownloadMissingMod(const fModName: string; var fModInfo: TList; var fDependencies: TStringList);
+  // Ищет мод по имени в списке PModInfo, возвращает nil если не найден
+  function FindModInfo(fModInfo: TList; const AName: string): PModInfo;
   var
-    URL, LatestVer, ExpectedSHA1, DownloadedFile: string;
-    ComputedSHA1: string;
+    k: Integer;
+  begin
+    Result := nil;
+    for k := 0 to fModInfo.Count - 1 do
+    begin
+      if PModInfo(fModInfo[k])^.ModName = AName then
+      begin
+        Result := PModInfo(fModInfo[k]);
+        Exit;
+      end;
+    end;
+  end;
+
+  // Разбирает массив "dependencies" из info.json (ARoot) и добавляет в fDeps имена модов,
+  // которых ещё нет ни в fModInfo, ни в fDeps. Встроенные моды пропускаются.
+  procedure AddDependencies(ARoot: TJsonNode; fModInfo: TList; fDeps: TStringList; fVerbose: Boolean);
+  var
+    DepNode: TJsonNode;
+    i: Integer;
+    DepName: string;
+  begin
+    DepNode := ARoot.Find('dependencies');
+    if (DepNode = nil) or (DepNode.Kind <> nkArray) then
+    begin
+      Exit;
+    end;
+    for i := 0 to DepNode.Count - 1 do
+    begin
+      DepName := ExtractModNameFromDependency(DepNode.Child(i).Value, IncludeRecommended);
+      if (DepName = '') or IsModIgnored(DepName) then
+      begin
+        Continue;
+      end;
+      if (FindModInfo(fModInfo, DepName) <> nil) or (fDeps.IndexOf(DepName) >= 0) then
+      begin
+        Continue;
+      end;
+      fDeps.Add(DepName);
+      if fVerbose then
+      begin
+        WriteLn('  Added dependency: ', DepName);
+      end;
+    end;
+  end;
+
+  // Достаёт info.json из ZIP-файла и добавляет его зависимости в fDeps
+  procedure CollectZipDependencies(const AZipFile: string; fModInfo: TList; fDeps: TStringList; fVerbose: Boolean);
+  var
+    S: TMemoryStream;
+    J: TJsonNode;
+  begin
+    S := TMemoryStream.Create;
+    try
+      if not UnzipInStream(S, AZipFile, 'info.json') then
+      begin
+        WriteLn('  Warning: info.json not found in ', ExtractFileName(AZipFile));
+        Exit;
+      end;
+      S.Position := 0;
+      J := TJsonNode.Create;
+      try
+        try
+          J.LoadFromStream(S);
+        except
+          WriteLn('  Warning: failed to parse info.json in ', ExtractFileName(AZipFile));
+          Exit;
+        end;
+        AddDependencies(J, fModInfo, fDeps, fVerbose);
+      finally
+        J.Free;
+      end;
+    finally
+      S.Free;
+    end;
+  end;
+
+  // Процедура загрузки недостающего мода (зависимости) и добавления его в список.
+  // Зависимости этого мода добавляются в список fDependencies.
+  procedure DownloadMissingMod(const fModName: string; fModInfo: TList; fDependencies: TStringList);
+  var
+    LatestVer, ExpectedSHA1, DownloadedFile: string;
     mJSONStream: TMemoryStream;
     pMod: PModInfo;
-    JSONFile, ReleasesNode, LastRelease, DepNode: TJsonNode;
-    i, j: Integer;
-    fDepName: string;
-    //IsIgnored: Boolean;
-    Found: Boolean;
+    JSONFile, ReleasesNode, LastRelease, ShaNode: TJsonNode;
   begin
     if GetStartDir = '' then
     begin
@@ -567,12 +755,10 @@ type
       exit;
     end;
 
-    URL := JSONInfoFull + UrlEncode(fModName);
-
     mJSONStream := TMemoryStream.Create;
     try
       // Получаем JSON с информацией о моде
-      if not DownloadToStream(URL, mJSONStream) then
+      if not DownloadToStream(JSONInfoFull + UrlEncode(fModName), mJSONStream) then
       begin
         WriteLn('  Failed to fetch mod information');
         Exit;
@@ -581,7 +767,12 @@ type
       mJSONStream.Position := 0;
       JSONFile := TJsonNode.Create;
       try
-        JSONFile.LoadFromStream(mJSONStream);
+        try
+          JSONFile.LoadFromStream(mJSONStream);
+        except
+          WriteLn('  Failed to parse mod information');
+          Exit;
+        end;
         // Ищем массив "releases"
         ReleasesNode := JSONFile.Find('releases');
         if (ReleasesNode = nil) or (ReleasesNode.Kind <> nkArray) or (ReleasesNode.Count = 0) then
@@ -590,44 +781,38 @@ type
           Exit;
         end;
 
-        // Берём последний релиз (самый новый)
-        LastRelease := ReleasesNode.Child(ReleasesNode.Count - 1);
-        if (LastRelease.Find('version') = nil) or (LastRelease.Find('sha1') = nil) then
+        // Берём релиз с максимальной версией
+        LastRelease := FindLatestRelease(ReleasesNode);
+        if LastRelease = nil then
         begin
-          WriteLn('  No version or sha1 found');
+          WriteLn('  Could not determine latest version');
+          Exit;
+        end;
+        ShaNode := LastRelease.Find('sha1');
+        if ShaNode = nil then
+        begin
+          WriteLn('  No sha1 found');
           Exit;
         end;
         LatestVer := LastRelease.Find('version').AsString;
-        ExpectedSHA1 := LastRelease.Find('sha1').AsString;
+        ExpectedSHA1 := ShaNode.AsString;
         if LatestVer = '' then
         begin
           WriteLn('  Could not determine latest version');
           Exit;
         end;
         WriteLn('  Latest version: ', LatestVer);
-
-        // Имя файла для сохранения
-        DownloadedFile := GetStartDir + fModName + '_' + LatestVer + '.zip';
-        // Скачиваем сам мод
-        ComputedSHA1 := DownloadFile(ModDownloadURL + UrlEncode(fModName) + '/' + LatestVer + '.zip', DownloadedFile);
-
-        if ComputedSHA1 = '' then
-        begin
-          WriteLn('  Download failed');
-          Exit;
-        end;
-
-        // Проверяем SHA1, если он предоставлен API
-        if (ExpectedSHA1 <> '') and (ComputedSHA1 <> ExpectedSHA1) then
-        begin
-          WriteLn('  SHA1 mismatch');
-          DeleteFile(DownloadedFile);
-          Exit;
-        end;
-        Msg('  Successfully downloaded and verified', $0A); // зелёный цвет
-
       finally
         JSONFile.Free;
+      end;
+
+      // Имя файла для сохранения
+      DownloadedFile := GetStartDir + fModName + '_' + LatestVer + '.zip';
+      // Скачиваем сам мод (проверка ZIP и SHA1 – внутри DownloadFile)
+      if not DownloadFile(ModDownloadURL + UrlEncode(fModName) + '/' + LatestVer + '.zip', DownloadedFile, ExpectedSHA1) then
+      begin
+        WriteLn('  Download failed');
+        Exit;
       end;
 
       // Создаём запись о моде и добавляем в общий список
@@ -636,69 +821,11 @@ type
       pMod^.CurrentVer := LatestVer;
       pMod^.LatestVer := LatestVer;
       pMod^.ExpectedSHA1 := ExpectedSHA1;
+      pMod^.FileName := DownloadedFile;
       fModInfo.Add(pMod);
 
       // Теперь извлекаем info.json из скачанного архива, чтобы найти его зависимости
-      mJSONStream.Clear;
-      if UnzipInStream(mJSONStream, DownloadedFile, 'info.json') then
-      begin
-        mJSONStream.Position := 0;
-        JSONFile := TJsonNode.Create;
-        try
-          JSONFile.LoadFromStream(mJSONStream);
-          DepNode := JSONFile.Find('dependencies');
-          if (DepNode <> nil) and (DepNode.Kind = nkArray) then
-          begin
-            for i := 0 to DepNode.Count - 1 do
-            begin
-              fDepName := Trim(DepNode.Child(i).Value);
-              if fDepName = '' then
-              begin
-                Continue;
-              end;
-
-              fDepName := ExtractModNameFromDependency(fDepName);
-              if fDepName = '' then
-              begin
-                Continue;
-              end;
-
-              if IsModIgnored(fDepName) then
-              begin
-                Continue;
-              end;
-
-              // Проверяем, не установлен ли уже этот мод
-              Found := False;
-              for j := 0 to fModInfo.Count - 1 do
-              begin
-                if PModInfo(fModInfo.Items[j])^.ModName = fDepName then
-                begin
-                  Found := True;
-                  Break;
-                end;
-              end;
-
-              // Если уже есть в основном списке или уже в списке зависимостей – пропускаем
-              if Found or (fDependencies.IndexOf(fDepName) >= 0) then
-              begin
-                Continue;
-              end;
-
-              // Добавляем новую зависимость в очередь на скачивание
-              fDependencies.Add(fDepName);
-              WriteLn('  Added dependency: ', fDepName);
-            end;
-          end;
-        finally
-          JSONFile.Free;
-        end;
-      end
-      else
-      begin
-        WriteLn('  Warning: info.json not found in downloaded archive');
-      end;
-
+      CollectZipDependencies(DownloadedFile, fModInfo, fDependencies, True);
     finally
       mJSONStream.Free;
     end;
@@ -707,26 +834,26 @@ type
   end;
 
 var
-  ZipPath, fName, fVersion, fDepName, dlURL: string;
-  DownloadedFile, CurrentFile, ComputedSHA1: string;
+  ZipPath, fName, fVersion, dlURL, LocalFile, DownloadedFile, PParam, DParam: string;
   GetExeName: string;
   InfoStream: TMemoryStream;
-  JSONFile, DepNode, LastRelease: TJsonNode;
-  AllDependencies, ModList: TStringList;
+  JSONFile, DepNode, LastRelease, NameNode, VerNode, ShaNode: TJsonNode;
+  AllDependencies, ModList, Attempted: TStringList;
   ModInfo: TList;
   sr: TSearchRec;
   pMod: PModInfo;
-  i, j, k: Integer;
-  //IsIgnored: Boolean;
-  Found: Boolean;
+  i, VerCmp: Integer;
   Cmd: TCmdLine;
-  ShowVersion, ShowHelp, IncludeRecommended: Boolean;
-  // флаг вывода версии, помощи, скачивания рекомендованных модов
+  ShowVersion, ShowHelp: Boolean;
+  // флаг вывода версии, помощи
   ModFromURL: string = ''; // хранение адреса для скачивания мода
+  TimeoutMs: DWORD;
 
 begin
   GetStartDir := ExtractFilePath(ParamStr(0)); // по умолчанию папка с exe
   GetExeName := ExtractFileName(ParamStr(0));
+  PParam := '';
+  DParam := '';
   // Начало программы: разбор параметров командной строки
   Cmd := TCmdLine.Create;
   try
@@ -740,22 +867,40 @@ begin
     // fmu.exe -p="some path"
     if Cmd.IsValid then
     begin
-      // Если параметр -P указан, пытаемся использовать его
-      GetStartDir := LowerCase(Cmd.StrKey['P']);
-      if not DirectoryExists(GetStartDir, False) then
-      begin
-        GetStartDir := ExtractFilePath(ParamStr(0));
-      end; // если папка не существует, возвращаемся к папке exe
-      ModFromURL := ExtractModNameFromURL(Cmd.StrKey['D']);
-
+      PParam := Cmd.StrKey['P'];
+      DParam := Cmd.StrKey['D'];
       ShowVersion := Cmd.BoolKey['V']; //флаг версии
       IncludeRecommended := Cmd.BoolKey['R']; //Флаг рекомендованных модов
       ShowHelp := Cmd.BoolKey['H']; //показать помощь
     end
+    else if ParamCount > 0 then
+    begin
+      WriteLn('Warning: invalid command line arguments, defaults are used. Run with /H for help.');
+    end;
   finally
     Cmd.Free;
-    GetStartDir := IncludeTrailingPathDelimiter(GetStartDir); // добавляем разделитель в конец пути
   end;
+
+  // Если параметр -P указан, пытаемся использовать его
+  if PParam <> '' then
+  begin
+    if DirectoryExists(PParam, False) then
+    begin
+      GetStartDir := PParam;
+    end
+    else
+    begin
+      WriteLn('Warning: folder not found: ', PParam, ' - the program folder is used instead');
+    end; // если папка не существует, остаёмся в папке exe
+  end;
+  GetStartDir := IncludeTrailingPathDelimiter(GetStartDir); // добавляем разделитель в конец пути
+
+  ModFromURL := ExtractModNameFromURL(DParam);
+  if (DParam <> '') and (ModFromURL = '') then
+  begin
+    WriteLn('Warning: cannot get mod name from URL: ', DParam);
+  end;
+
   writeln();
   if ShowHelp then
   begin
@@ -807,6 +952,11 @@ begin
     ReadLn;
     Exit;
   end;
+  // Таймауты, чтобы программа не зависала навсегда на оборванном соединении
+  TimeoutMs := NET_TIMEOUT_MS;
+  InternetSetOption(GlobalInetSession, INTERNET_OPTION_CONNECT_TIMEOUT, @TimeoutMs, SizeOf(TimeoutMs));
+  InternetSetOption(GlobalInetSession, INTERNET_OPTION_SEND_TIMEOUT, @TimeoutMs, SizeOf(TimeoutMs));
+  InternetSetOption(GlobalInetSession, INTERNET_OPTION_RECEIVE_TIMEOUT, @TimeoutMs, SizeOf(TimeoutMs));
 
   // --- Создание списков ---
   ModInfo := TList.Create;          // список всех обработанных модов (PModInfo)
@@ -814,285 +964,255 @@ begin
   AllDependencies := TStringList.Create; // список имён недостающих зависимостей
   AllDependencies.Sorted := True;
   AllDependencies.Duplicates := dupIgnore;
-
-  if ModFromURL <> '' then
-  begin
-    Found := False;
-    // на будующее,если мы решим добавить в ModInfo какой либо мод, или если будет обработка списков
-    for i := 0 to ModInfo.Count - 1 do
-    begin
-      if PModInfo(ModInfo[i])^.ModName = ModFromURL then
-      begin
-        Found := True;
-        Break;
-      end;
-    end;
-
-    if not Found then
-    begin
-      // Скачиваем как "недостающий мод" что бы не сломать логику
-      WriteLn('Downloading mod: ', ModFromURL);
-      DownloadMissingMod(ModFromURL, ModInfo, AllDependencies);
-    end;
-  end;
-
+  Attempted := TStringList.Create;
+  // зависимости, которые уже пробовали скачать (чтобы не повторять неудачи)
+  Attempted.Sorted := True;
+  Attempted.Duplicates := dupIgnore;
   InfoStream := TMemoryStream.Create; // поток для временного хранения info.json и JSON-ответов
-  try
-    // Шаг 1: Поиск всех ZIP-файлов в рабочей папке
-    if FindFirst(ZipPath, faAnyFile, sr) = 0 then
-    begin
-      repeat
-        ModList.Add(sr.Name);
-      until FindNext(sr) <> 0;
-      FindClose(sr);
-    end;
 
-    // Шаг 2: Обработка каждого найденного ZIP-файла
-    for i := 0 to ModList.Count - 1 do
-    begin
-      InfoStream.Clear;
-      if IsValidZipFile(GetStartDir + ModList[i]) then
+  try
+    try
+      if ModFromURL <> '' then
       begin
-        // Пытаемся извлечь info.json
-        if UnzipInStream(InfoStream, GetStartDir + ModList[i], 'info.json') then
+        // на будущее, если мы решим добавить в ModInfo какой либо мод, или если будет обработка списков
+        if FindModInfo(ModInfo, ModFromURL) = nil then
         begin
-          InfoStream.Position := 0;
+          // Скачиваем как "недостающий мод" что бы не сломать логику
+          WriteLn('Downloading mod: ', ModFromURL);
+          DownloadMissingMod(ModFromURL, ModInfo, AllDependencies);
+        end;
+      end;
+
+      // Шаг 1: Поиск всех ZIP-файлов в рабочей папке
+      if FindFirst(ZipPath, faAnyFile, sr) = 0 then
+      begin
+        try
+          repeat
+            if (sr.Attr and faDirectory) = 0 then
+            begin
+              ModList.Add(sr.Name);
+            end;
+          until FindNext(sr) <> 0;
+        finally
+          FindClose(sr);
+        end;
+      end;
+
+      // Шаг 2: Обработка каждого найденного ZIP-файла
+      for i := 0 to ModList.Count - 1 do
+      begin
+        InfoStream.Clear;
+        LocalFile := GetStartDir + ModList[i];
+        if IsValidZipFile(LocalFile) then
+        begin
+          // Пытаемся извлечь info.json
+          if UnzipInStream(InfoStream, LocalFile, 'info.json') then
+          begin
+            InfoStream.Position := 0;
+            JSONFile := TJsonNode.Create;
+            try
+              try
+                JSONFile.LoadFromStream(InfoStream);
+              except
+                WriteLn('Warning: failed to parse info.json in ', ModList[i]);
+                Continue;
+              end;
+              fName := '';
+              fVersion := '';
+              NameNode := JSONFile.Find('name');
+              VerNode := JSONFile.Find('version');
+              if NameNode <> nil then
+              begin
+                fName := NameNode.AsString;       // имя мода
+              end;
+              if VerNode <> nil then
+              begin
+                fVersion := VerNode.AsString;     // версия из локального файла
+              end;
+              // Без имени запрос ушёл бы на URL со списком ВСЕХ модов портала
+              if (fName = '') or (fVersion = '') then
+              begin
+                WriteLn('Warning: no name or version in info.json of ', ModList[i]);
+                Continue;
+              end;
+
+              // Проверяем, не добавлен ли уже этот мод (например, через параметр /D)
+              if FindModInfo(ModInfo, fName) <> nil then
+              begin
+                // Мод уже есть – пропускаем
+                Continue;
+              end;
+
+              New(pMod);
+              pMod^.ModName := fName;
+              pMod^.CurrentVer := fVersion;
+              pMod^.LatestVer := '';
+              pMod^.ExpectedSHA1 := '';
+              pMod^.FileName := LocalFile;
+              ModInfo.Add(pMod);
+
+              // Обрабатываем зависимости из info.json
+              AddDependencies(JSONFile, ModInfo, AllDependencies, False);
+            finally
+              JSONFile.Free;
+            end;
+          end
+          else
+          begin
+            WriteLn('Warning: info.json not found in ', ModList[i]);
+          end;
+        end;
+      end;
+
+      // Если не найдено ни одного мода – завершаем
+      if ModInfo.Count > 0 then
+      begin
+        Msg('Checking for updates...', $0E);
+      end // жёлтый
+      else
+      begin
+        Msg('Nothing found... Skipping', $0C); // красный
+        WriteLn('Press Enter to exit...');
+        ReadLn;
+        Exit;
+      end;
+      WriteLn();
+
+      // Шаг 3: Проверка обновлений для каждого установленного мода
+      for i := 0 to ModInfo.Count - 1 do
+      begin
+        pMod := PModInfo(ModInfo[i]);
+        Msg(pMod^.ModName + ' (current version: ' + pMod^.CurrentVer + ')', $0F); // белый
+
+        // Запрашиваем информацию о моде с сервера
+        InfoStream.Clear;
+        dlURL := JSONInfoFull + UrlEncode(pMod^.ModName);
+        if DownloadToStream(dlURL, InfoStream) then
+        begin
           JSONFile := TJsonNode.Create;
           try
-            JSONFile.LoadFromStream(InfoStream);
-            fName := JSONFile.Force('name').AsString;       // имя мода
-            fVersion := JSONFile.Force('version').AsString; // версия из локального файла
-
-            // !!!Грубый фикс!!! Подумать!!!
-            // Проверяем, не добавлен ли уже этот мод (например, через параметр /D)
-            // Повторная проверка нужна что бы корректно получить все зависимости не ломая логику и не усложняя код
-            Found := False;
-            for k := 0 to ModInfo.Count - 1 do
-            begin
-              if PModInfo(ModInfo[k])^.ModName = fName then
-              begin
-                Found := True;
-                Break;
-              end;
-            end;
-            if Found then
-            begin
-              // Мод уже есть – пропускаем
+            try
+              JSONFile.LoadFromStream(InfoStream);
+            except
+              WriteLn('  Failed to parse mod information');
               Continue;
             end;
-
-            New(pMod);
-            pMod^.ModName := fName;
-            pMod^.CurrentVer := fVersion;
-            pMod^.LatestVer := '';
-            pMod^.ExpectedSHA1 := '';
-            ModInfo.Add(pMod);
-
-            // Обрабатываем зависимости из info.json
-            DepNode := JSONFile.Find('dependencies');
-            if DepNode <> nil then
+            // Ищем массив releases и берём релиз с максимальной версией
+            DepNode := JSONFile.Find('releases');
+            if (DepNode <> nil) and (DepNode.Kind = nkArray) and (DepNode.Count > 0) then
             begin
-              for j := 0 to DepNode.Count - 1 do
+              LastRelease := FindLatestRelease(DepNode);
+              if LastRelease <> nil then
               begin
-                fDepName := Trim(DepNode.Child(j).Value);
-
-                if IncludeRecommended then
+                pMod^.LatestVer := LastRelease.Find('version').AsString;
+                ShaNode := LastRelease.Find('sha1');
+                if ShaNode <> nil then
                 begin
-                  fDepName := Trim(StringReplace(fDepName, '"', '', [rfReplaceAll]));
-                  if Copy(fDepName, 1, 3) = '(?)' then
-                  begin
-                    fDepName := Trim(Copy(fDepName, 4, MaxInt));
-                  end
-                  else if (fDepName <> '') and (fDepName[1] = '?') then
-                  begin
-                    fDepName := Trim(Copy(fDepName, 2, MaxInt));
-                  end;
-                end;
-                fDepName := ExtractModNameFromDependency(fDepName);
-                if fDepName = '' then
-                begin
-                  Continue;
-                end;
-
-                if not IsModIgnored(fDepName) then
-                begin
-                  if AllDependencies.IndexOf(fDepName) = -1 then
-                  begin
-                    AllDependencies.Add(fDepName);
-                  end; // добавляем в общий список, если ещё нет
+                  pMod^.ExpectedSHA1 := ShaNode.AsString;
                 end;
               end;
             end;
           finally
             JSONFile.Free;
           end;
-        end
-        else
-        begin
-          WriteLn('Warning: info.json not found in ', ModList[i]);
-        end;
-      end;
-    end;
 
-    // Если не найдено ни одного мода – завершаем
-    if ModInfo.Count > 0 then
-    begin
-      Msg('Checking for updates...', $0E);
-    end // жёлтый
-    else
-    begin
-      Msg('Nothing found... Skipping', $0C); // красный
-      WriteLn('Press Enter to exit...');
-      ReadLn;
-      Exit;
-    end;
-    WriteLn();
-
-    // Шаг 3: Проверка обновлений для каждого установленного мода
-    for i := 0 to ModInfo.Count - 1 do
-    begin
-      pMod := PModInfo(ModInfo[i]);
-      Msg(pMod^.ModName + ' (current version: ' + pMod^.CurrentVer + ')', $0F); // белый
-
-      // Запрашиваем информацию о моде с сервера
-      InfoStream.Clear;
-      dlURL := JSONInfoFull + UrlEncode(pMod^.ModName);
-      if DownloadToStream(dlURL, InfoStream) then
-      begin
-        JSONFile := TJsonNode.Create;
-        try
-          try
-            JSONFile.LoadFromStream(InfoStream);
-          except
-            WriteLn('  Failed to parse mod information');
-            Continue;
-          end;
-          // Ищем массив releases и берём последний куст
-          DepNode := JSONFile.Find('releases');
-          if (DepNode <> nil) and (DepNode.Kind = nkArray) and (DepNode.Count > 0) then
+          if pMod^.LatestVer = '' then
           begin
-            LastRelease := DepNode.Child(DepNode.Count - 1);
-            if LastRelease.Find('version') <> nil then
-            begin
-              pMod^.LatestVer := LastRelease.Find('version').AsString;
-            end;
-            if LastRelease.Find('sha1') <> nil then
-            begin
-              pMod^.ExpectedSHA1 := LastRelease.Find('sha1').AsString;
-            end;
-          end;
-        finally
-          JSONFile.Free;
-        end;
-
-        if pMod^.LatestVer <> '' then
-        begin
-          WriteLn('  Latest version: ', pMod^.LatestVer);
-          if pMod^.CurrentVer <> pMod^.LatestVer then
-          begin
-            Msg('  Update available', $0E); // жёлтый
-            CurrentFile := GetStartDir + pMod^.ModName + '_' + pMod^.CurrentVer + '.zip';
-            DownloadedFile := GetStartDir + pMod^.ModName + '_' + pMod^.LatestVer + '.zip';
-
-            // Скачиваем новую версию
-            ComputedSHA1 := DownloadFile(ModDownloadURL + UrlEncode(pMod^.ModName) + '/' + pMod^.LatestVer + '.zip', DownloadedFile);
-
-            if ComputedSHA1 <> '' then
-            begin
-              if pMod^.ExpectedSHA1 <> '' then
-              begin
-                if ComputedSHA1 = pMod^.ExpectedSHA1 then
-                begin
-                  Msg('  SHA1 check passed', $0A); // зелёный
-                  DeleteFile(CurrentFile); // удаляем старый файл
-                end
-                else
-                begin
-                  Msg('  SHA1 mismatch!', $0C); // красный
-                  WriteLn('    Expected: ', pMod^.ExpectedSHA1);
-                  WriteLn('    Got:      ', ComputedSHA1);
-                  DeleteFile(DownloadedFile); // удаляем битый файл
-                end;
-              end
-              else
-              begin
-                WriteLn('  SHA1 verification skipped (no checksum provided)');
-              end;
-            end
-            else
-            begin
-              WriteLn('  Download failed or file is empty');
-              if FileExists(DownloadedFile) then
-              begin
-                DeleteFile(DownloadedFile);
-              end;
-            end;
+            WriteLn('  No releases found');
           end
           else
           begin
-            Msg('  Already up to date', $0A); // зелёный
+            WriteLn('  Latest version: ', pMod^.LatestVer);
+            VerCmp := CompareVersions(pMod^.LatestVer, pMod^.CurrentVer);
+            if VerCmp > 0 then
+            begin
+              Msg('  Update available', $0E); // жёлтый
+              DownloadedFile := GetStartDir + pMod^.ModName + '_' + pMod^.LatestVer + '.zip';
+
+              // Скачиваем новую версию (проверка ZIP и SHA1 – внутри DownloadFile)
+              if DownloadFile(ModDownloadURL + UrlEncode(pMod^.ModName) + '/' + pMod^.LatestVer + '.zip',
+                DownloadedFile, pMod^.ExpectedSHA1) then
+              begin
+                // Удаляем старый файл (по реальному имени, а не по реконструированному)
+                if (pMod^.FileName <> '') and not SameText(pMod^.FileName, DownloadedFile) then
+                begin
+                  DeleteFile(pMod^.FileName);
+                end;
+                pMod^.FileName := DownloadedFile;
+                // У новой версии могут появиться новые зависимости
+                CollectZipDependencies(DownloadedFile, ModInfo, AllDependencies, True);
+              end
+              else
+              begin
+                WriteLn('  Update failed, the old version is kept');
+              end;
+            end
+            else if VerCmp = 0 then
+            begin
+              Msg('  Already up to date', $0A); // зелёный
+            end
+            else
+            begin
+              Msg('  Local version is newer than the latest release, skipping', $0E); // жёлтый
+            end;
           end;
-        end;
-      end
-      else
-      begin
-        Msg('Failed to fetch: ' + pMod^.ModName + '. Skipping.', $08);  // тёмно-серый
-      end;
-    end;
-
-    // Шаг 4: Обработка недостающих зависимостей (рекурсивно)
-    if Assigned(AllDependencies) and (AllDependencies.Count > 0) then
-    begin
-
-      // Удаляем те зависимости, которые уже есть в ModInfo (уже установлены)
-      for i := AllDependencies.Count - 1 downto 0 do
-      begin
-        fDepName := AllDependencies[i];
-        Found := False;
-        for j := 0 to ModInfo.Count - 1 do
+        end
+        else
         begin
-          if PModInfo(ModInfo[j])^.ModName = fDepName then
+          Msg('Failed to fetch: ' + pMod^.ModName + '. Skipping.', $08);  // тёмно-серый
+        end;
+      end;
+
+      // Шаг 4: Обработка недостающих зависимостей (рекурсивно)
+      if AllDependencies.Count > 0 then
+      begin
+        // Удаляем те зависимости, которые уже есть в ModInfo (уже установлены)
+        for i := AllDependencies.Count - 1 downto 0 do
+        begin
+          if FindModInfo(ModInfo, AllDependencies[i]) <> nil then
           begin
-            Found := True;
-            Break;
+            AllDependencies.Delete(i);
           end;
         end;
-        if Found then
+
+        // Рекурсивно скачиваем оставшиеся зависимости
+        while AllDependencies.Count > 0 do
         begin
-          AllDependencies.Delete(i);
+          fName := AllDependencies[0];
+          AllDependencies.Delete(0);
+          if Attempted.IndexOf(fName) >= 0 then
+          begin
+            Continue; // уже пробовали, повторять не будем
+          end;
+          Attempted.Add(fName);
+          WriteLn('Downloading missing dependency: ', fName);
+          DownloadMissingMod(fName, ModInfo, AllDependencies);
         end;
       end;
-
-      // Рекурсивно скачиваем оставшиеся зависимости
-      while AllDependencies.Count > 0 do
+    finally
+      // Шаг 5: Чистим всё за собой
+      for i := 0 to ModInfo.Count - 1 do
       begin
-        fDepName := AllDependencies[0];
-        AllDependencies.Delete(0);
-        WriteLn('Downloading missing dependency: ', fDepName);
-        DownloadMissingMod(fDepName, ModInfo, AllDependencies);
+        Dispose(PModInfo(ModInfo[i]));
       end;
+      ModList.Free;
+      AllDependencies.Free;
+      Attempted.Free;
+      ModInfo.Free;
+      InfoStream.Free;
+      // Закрываем сессию WinInet (в том числе при досрочном выходе или исключении)
+      InternetCloseHandle(GlobalInetSession);
+      GlobalInetSession := nil;
     end;
-    // Шаг 5: Чистим всё за собой
-  finally
-    // Освобождение памяти
-    for i := 0 to ModInfo.Count - 1 do
+
+    WriteLn('');
+    Msg('All done.', $0A); // зелёный
+  except
+    on E: Exception do
     begin
-      Dispose(PModInfo(ModInfo[i]));
+      Msg('Fatal error: ' + E.ClassName + ': ' + E.Message, $0C); // красный
     end;
-    ModList.Free;
-    AllDependencies.Free;
-    ModInfo.Free;
-    InfoStream.Free;
   end;
-
-  // Закрываем сессию WinInet
-  if GlobalInetSession <> nil then
-  begin
-    InternetCloseHandle(GlobalInetSession);
-  end;
-
-  WriteLn('');
-  Msg('All done.', $0A); // зелёный
   WriteLn('Press Enter to exit...');
   ReadLn;
 end.
